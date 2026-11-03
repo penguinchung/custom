@@ -6826,6 +6826,14 @@
     });
 
     // appearance / theme
+    // 拖動色盤時 input 事件一秒會跳幾十次；每次都完整存檔（整份資料含照片轉文字再寫入）會卡到色盤一頓一頓地跳。
+    // 所以拖動時只即時換色，停手 0.7 秒、關掉色盤、或離開頁面時才存一次。
+    let themeSaveTimer = null;
+    function flushThemeSave(){
+      if(themeSaveTimer === null) return;
+      clearTimeout(themeSaveTimer); themeSaveTimer = null;
+      persist();
+    }
     function onThemeInput(){
       state.theme = {
         primary: document.getElementById("themePrimary").value,
@@ -6834,13 +6842,18 @@
         danger: document.getElementById("themeDanger").value
       };
       applyTheme(state.theme);
-      persist();
+      clearTimeout(themeSaveTimer);
+      themeSaveTimer = setTimeout(flushThemeSave, 700);
     }
-    document.getElementById("themePrimary").oninput = onThemeInput;
-    document.getElementById("themeBg").oninput = onThemeInput;
-    document.getElementById("themeAmber").oninput = onThemeInput;
-    document.getElementById("themeDanger").oninput = onThemeInput;
+    ["themePrimary","themeBg","themeAmber","themeDanger"].forEach(id => {
+      const el = document.getElementById(id);
+      el.oninput = onThemeInput;
+      el.onchange = () => { onThemeInput(); flushThemeSave(); };
+    });
+    document.addEventListener("visibilitychange", () => { if(document.visibilityState === "hidden") flushThemeSave(); });
+    window.addEventListener("pagehide", flushThemeSave);
     document.getElementById("btnResetTheme").onclick = () => {
+      clearTimeout(themeSaveTimer); themeSaveTimer = null;
       state.theme = { ...DEFAULT_THEME };
       applyTheme(state.theme);
       renderAppearance();
