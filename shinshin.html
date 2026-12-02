@@ -416,6 +416,13 @@
   body.booting .view, body.booting #mainTabs, body.booting footer.note .foot-owner-note{display:none !important;}
   @media (prefers-reduced-motion:reduce){ .boot-loading .dot{animation:none; opacity:.6;} }
 </style>
+<script>
+  /* 頁面一出來就套上次用的顏色，避免先閃一下預設的綠色再變成設定的顏色 */
+  try{
+    var v = JSON.parse(localStorage.getItem("inv-theme-vars") || "null");
+    if(v) for(var k in v) document.documentElement.style.setProperty(k, v[k]);
+  }catch(e){}
+</script>
 </head>
 <body class="booting">
 <script>
@@ -1655,6 +1662,13 @@
     root.setProperty("--amber-soft", makeSoft(theme.amber));
     root.setProperty("--danger", theme.danger);
     root.setProperty("--danger-soft", makeSoft(theme.danger));
+    // 記下目前的顏色，下次開頁一出來就套用（見 <head> 裡的小段程式）
+    try{
+      const vars = {};
+      ["--bg","--primary","--primary-dark","--primary-soft","--amber","--amber-soft","--danger","--danger-soft"]
+        .forEach(k => { vars[k] = root.getPropertyValue(k); });
+      localStorage.setItem("inv-theme-vars", JSON.stringify(vars));
+    }catch(e){}
   }
   function renderAppearance(){
     const t = state.theme || DEFAULT_THEME;
@@ -2005,7 +2019,7 @@
     const out = { imageCount: imgs.length };
     if(cover.indexOf("data:") === 0){
       const t = thumbs && thumbs[thumbKey];
-      if(t) out.thumb = t;
+      if(t){ out.thumb = t; if(thumbTags[thumbKey]) out.ts = thumbTags[thumbKey]; }
     } else if(cover){
       out.image = cover;
     }
@@ -2200,6 +2214,24 @@
       img.src = src;
     });
   }
+  /* 做過的縮圖記起來：封面沒換就沿用雲端上那張（public 每列的 ts＝封面指紋.當時的大小預算）。
+     不然每次開後台第一次存檔都要把一百多張重做一遍（實測約 10 秒，手機更久）。 */
+  const thumbReuse = {};   // key -> { sig, budget, thumb }
+  const thumbTags = {};    // key -> 要寫進 public 列的 ts
+  function coverHash(src){
+    let h = 2166136261 ^ src.length;
+    for(let i = 0; i < src.length; i += 37) h = Math.imul(h ^ src.charCodeAt(i), 16777619);
+    for(let i = Math.max(0, src.length - 64); i < src.length; i++) h = Math.imul(h ^ src.charCodeAt(i), 16777619);
+    return (h >>> 0).toString(36) + "-" + src.length.toString(36);
+  }
+  function seedThumbReuse(pub){
+    if(!pub) return;
+    [["p:", pub.products], ["c:", pub.composites]].forEach(([prefix, rows]) => (rows || []).forEach(r => {
+      if(!r.thumb || !r.ts) return;
+      const [sig, budget] = String(r.ts).split(".");
+      thumbReuse[prefix + r.id] = { sig, budget: parseInt(budget, 36), thumb: r.thumb };
+    }));
+  }
   async function buildThumbs(products, composites){
     const listed = products.filter(p => p.listed !== false).length + composites.filter(c => c.listed !== false).length;
     // shop/public 整份要壓在 1MB 內：每張縮圖有位元組預算（商品越多越小），超過就逐步縮小尺寸／畫質重做
@@ -2211,12 +2243,19 @@
     composites.forEach(c => { if(c.listed !== false) jobs.push(["c:" + c.id, itemImages(c)[0] || ""]); });
     for(const [key, cover] of jobs){
       if(cover.indexOf("data:") !== 0) continue;
-      let t = "";
-      for(const [d, q] of steps){
-        t = await makeThumb(cover, d, q);
-        if(!t || t.length <= budget) break;
+      const sig = coverHash(cover);
+      let rec = thumbReuse[key];
+      if(!(rec && rec.sig === sig && (rec.budget <= budget || rec.thumb.length <= budget))){
+        let t = "";
+        for(const [d, q] of steps){
+          t = await makeThumb(cover, d, q);
+          if(!t || t.length <= budget) break;
+        }
+        if(!t) continue;
+        rec = thumbReuse[key] = { sig, budget, thumb: t };
       }
-      if(t) thumbs[key] = t;
+      thumbs[key] = rec.thumb;
+      thumbTags[key] = sig + "." + rec.budget.toString(36);
     }
     return thumbs;
   }
@@ -2321,6 +2360,31 @@
       await batch.commit();
     }
   }
+  /* 更新客人看的 shop/public（要做縮圖，比較慢）。排隊執行；期間又有新的存檔就讓新的那次來發佈，
+     舊資料才不會晚到、把新的蓋回去。回傳 true＝這次已發佈完成。 */
+  let fbSaveSeq = 0;
+  let fbPublishChain = Promise.resolve();
+  async function fbPublishPublic(seq){
+    if(seq !== fbSaveSeq) return false;
+    const thumbs = await buildThumbs(state.products, state.composites);
+    if(seq !== fbSaveSeq || !FB.isOwner || state._customerView) return false;
+    const pubMeta = buildPublicDoc(thumbs);
+    // 縮圖放在 shop/public，商品非常多時別撐爆 1MB：超過就從最後面的商品開始拿掉縮圖
+    let pubSize = byteSize(pubMeta);
+    if(pubSize > 900000){
+      const rows = pubMeta.products.concat(pubMeta.composites);
+      for(let i = rows.length - 1; i >= 0 && pubSize > 900000; i--){
+        if(rows[i].thumb){ pubSize -= rows[i].thumb.length; delete rows[i].thumb; delete rows[i].ts; }
+      }
+      showToast("商品很多，部分商品的首頁縮圖沒有同步，客人點進商品才看得到照片。", 6000);
+    }
+    await FB.db.doc("shop/public").set(pubMeta);
+    FB._pub = pubMeta; FB._appliedStamp = pubMeta.updatedAt;
+    writePublicCache(pubMeta); // 這台裝置下次開頁先用最新的，不會閃回舊顏色／舊價格
+    if(seq !== fbSaveSeq) return false;
+    await FB.db.doc("shop/private").update({ _pubPending: false });
+    return true;
+  }
   async function fbSaveNow(){
     if(!(FB.enabled && FB.isOwner)) return;
     clearTimeout(FB._saveTimer);
@@ -2331,9 +2395,11 @@
     if(heaviest && heaviest.size > 900000){
       showToast(`「${heaviest.name}」的照片太大（約 ${Math.round(heaviest.size / 1024)}KB），單一商品的照片最多約 1MB，請減少照片張數。`, 6000);
     }
+    const seq = ++fbSaveSeq;
     try{
       const { products, composites, ...metaRest } = state;
-      const privMeta = { ...metaRest, products: products.map(stripImageFields), composites: composites.map(stripImageFields), orders: [], _savedAt: new Date().toISOString(), _thumbsV: 5 };
+      // _pubPending：客人看的那份還沒更新完；中途關掉頁面的話，下次老闆登入會自動補發
+      const privMeta = { ...metaRest, products: products.map(stripImageFields), composites: composites.map(stripImageFields), orders: [], _savedAt: new Date().toISOString(), _thumbsV: 5, _pubPending: true };
       // Firestore 單份文件上限 1MB（以 UTF-8 位元組算，中文一字 3 bytes）。
       // 商品資料＋進出貨／支出紀錄都放在 shop/private，紀錄會一直累積，快滿時提早提醒。
       fbLastPrivBytes = byteSize(privMeta);
@@ -2341,23 +2407,8 @@
         fbPrivWarned = true;
         showToast(`雲端資料已用到單份上限的約 ${Math.round(fbLastPrivBytes / 1048576 * 100)}%（多半是進出貨、支出紀錄累積）。快滿時存檔會失敗，建議先用「匯出資料」備份。`, 9000);
       }
-      const thumbs = await buildThumbs(products, composites);
-      const pubMeta = buildPublicDoc(thumbs);
-      // 縮圖放在 shop/public，商品非常多時別撐爆 1MB：超過就從最後面的商品開始拿掉縮圖
-      let pubSize = byteSize(pubMeta);
-      if(pubSize > 900000){
-        const rows = pubMeta.products.concat(pubMeta.composites);
-        for(let i = rows.length - 1; i >= 0 && pubSize > 900000; i--){
-          if(rows[i].thumb){ pubSize -= rows[i].thumb.length; delete rows[i].thumb; }
-        }
-        showToast("商品很多，部分商品的首頁縮圖沒有同步，客人點進商品才看得到照片。", 6000);
-      }
-      // 文字資料（名稱/價格/庫存…）兩份一起存——批次寫入是「全部成功或全部失敗」，
-      // 但這兩份已經不含照片，正常不會太大，所以綁在一起沒問題。
-      await fbCommitInChunks([
-        [FB.db.doc("shop/private"), privMeta],
-        [FB.db.doc("shop/public"), pubMeta]
-      ]);
+      // 文字資料（顏色、名稱、價格、庫存…）第一個寫進雲端，不等縮圖，馬上重整也不會掉
+      await FB.db.doc("shop/private").set(privMeta);
       // 照片一定要「每個商品各自獨立送出」，不能跟上面合併成同一批次：
       // 批次寫入只要有一筆超過 1MB 就會整批失敗，等於一項商品的照片太大會拖累其他商品全部同步不了，
       // 完全違背「拆開存放」的目的，所以這裡改用個別送出＋各自抓錯誤，彼此不互相影響。
@@ -2369,8 +2420,12 @@
       const results = await Promise.allSettled(imageWrites.map(w => w.ref.set(w.data)));
       results.forEach((r, i) => { if(r.status === "fulfilled") imgSigs[imageWrites[i].key] = imageWrites[i].sig; });
       const failedNames = results.map((r, i) => r.status === "rejected" ? imageWrites[i].name : null).filter(Boolean);
+      const publish = fbPublishChain.then(() => fbPublishPublic(seq));
+      fbPublishChain = publish.catch(() => {});
+      const published = await publish;
       FB.firstRun = false;
       updateCloudUploadBtn();
+      if(!published && !failedNames.length) return; // 有更新的存檔接手了，狀態由它顯示
       if(failedNames.length){
         fbLastErrorMsg = `以下商品／組合的照片太大、沒有同步成功：${failedNames.join("、")}。其餘商品已正常同步，請幫這幾項減少照片張數。`;
         showToast(fbLastErrorMsg, 8000);
@@ -6850,8 +6905,10 @@
       el.oninput = onThemeInput;
       el.onchange = () => { onThemeInput(); flushThemeSave(); };
     });
-    document.addEventListener("visibilitychange", () => { if(document.visibilityState === "hidden") flushThemeSave(); });
-    window.addEventListener("pagehide", flushThemeSave);
+    // 離開頁面時：先把延後中的顏色存起來，再立刻送上雲端（只存起來的話，雲端那個 0.8 秒的排隊來不及跑）
+    const flushThemeOnLeave = () => { flushThemeSave(); fbFlushPendingSave(); };
+    document.addEventListener("visibilitychange", () => { if(document.visibilityState === "hidden") flushThemeOnLeave(); });
+    window.addEventListener("pagehide", flushThemeOnLeave);
     document.getElementById("btnResetTheme").onclick = () => {
       clearTimeout(themeSaveTimer); themeSaveTimer = null;
       state.theme = { ...DEFAULT_THEME };
@@ -6878,6 +6935,7 @@
         if(FB.isOwner){
           const priv = await fbLoadDoc("shop/private");
           if(priv && priv.products){
+            seedThumbReuse(FB._pub || await fbLoadDoc("shop/public"));
             adoptPrivateDoc(priv);
             await fetchAndMergeImages(state);
             FB.firstRun = false;
@@ -6897,7 +6955,8 @@
             : "已登入老闆模式，雲端同步中。");
           // 雲端公開資料還是舊格式（沒有首頁縮圖）：登入後自動補存一次，之後客人首頁就只載入縮圖
           // 選項用全形逗號打的、剛被自動拆開，也順便存回雲端
-          if(!FB.firstRun && (state._thumbsV !== 5 || optionsSplitFixed)){ optionsSplitFixed = false; fbQueueSave(); }
+          // _pubPending：上次還沒發佈完就被關掉 → 補發
+          if(!FB.firstRun && (state._thumbsV !== 5 || state._pubPending || optionsSplitFixed)){ optionsSplitFixed = false; fbQueueSave(); }
         } else {
           fbUnsubscribeOrders();
           FB.firstRun = false;
