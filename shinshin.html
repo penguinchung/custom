@@ -1328,8 +1328,12 @@
         <label>缺貨／刪除警示色</label>
         <input type="color" id="themeDanger">
       </div>
-      <button class="btn" id="btnResetTheme">還原預設顏色</button>
-      <p class="muted" style="margin-top:12px;">顏色會即時套用到整個系統的按鈕、卡片與提示標籤，並會一併存進「匯出資料」的檔案中，不會因為重新整理而消失（除非清除瀏覽器分頁）。</p>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button class="btn primary" id="btnSaveTheme" disabled>儲存顏色</button>
+        <button class="btn" id="btnResetTheme">還原預設顏色</button>
+      </div>
+      <p class="muted" id="themeHint" style="margin-top:8px; font-weight:700;"></p>
+      <p class="muted" style="margin-top:12px;">挑顏色時畫面會先預覽，按「儲存顏色」才會真的存起來（客人看到的店面也會跟著改）。沒按儲存就離開，會恢復原本的顏色。</p>
     </div>
   </section>
 
@@ -1652,7 +1656,7 @@
     const {h,s} = hexToHsl(hex);
     return hslToHex(h, Math.min(s,55), 92);
   }
-  function applyTheme(theme){
+  function applyTheme(theme, previewOnly){
     const root = document.documentElement.style;
     root.setProperty("--bg", theme.bg);
     root.setProperty("--primary", theme.primary);
@@ -1662,7 +1666,8 @@
     root.setProperty("--amber-soft", makeSoft(theme.amber));
     root.setProperty("--danger", theme.danger);
     root.setProperty("--danger-soft", makeSoft(theme.danger));
-    // 記下目前的顏色，下次開頁一出來就套用（見 <head> 裡的小段程式）
+    // 記下目前的顏色，下次開頁一出來就套用（見 <head> 裡的小段程式）；只是預覽的顏色不記
+    if(previewOnly) return;
     try{
       const vars = {};
       ["--bg","--primary","--primary-dark","--primary-soft","--amber","--amber-soft","--danger","--danger-soft"]
@@ -1670,12 +1675,54 @@
       localStorage.setItem("inv-theme-vars", JSON.stringify(vars));
     }catch(e){}
   }
-  function renderAppearance(){
-    const t = state.theme || DEFAULT_THEME;
+  function setThemePickers(t){
     document.getElementById("themePrimary").value = t.primary;
     document.getElementById("themeBg").value = t.bg;
     document.getElementById("themeAmber").value = t.amber;
     document.getElementById("themeDanger").value = t.danger;
+  }
+  /* 外觀顏色：挑的時候只預覽（themeDraft），按「儲存顏色」才寫進資料與雲端 */
+  let themeDraft = null;
+  function themeStatus(text){
+    const hint = document.getElementById("themeHint");
+    if(hint) hint.textContent = text;
+    const btn = document.getElementById("btnSaveTheme");
+    if(btn) btn.disabled = !themeDraft;
+  }
+  function previewTheme(t){
+    const saved = state.theme || DEFAULT_THEME;
+    const same = ["primary","bg","amber","danger"].every(k => String(t[k]).toLowerCase() === String(saved[k]).toLowerCase());
+    themeDraft = same ? null : t;
+    applyTheme(t, true);
+    themeStatus(same ? "" : "● 顏色尚未儲存，按「儲存顏色」才會生效");
+  }
+  async function saveThemeDraft(){
+    if(!themeDraft) return;
+    state.theme = themeDraft; themeDraft = null;
+    applyTheme(state.theme);
+    setThemePickers(state.theme);
+    themeStatus("儲存中…");
+    persist();
+    if(FB.enabled && FB.isOwner){
+      await fbSaveNow();
+      themeStatus(fbSyncState === "error" ? "⚠ 雲端儲存失敗，請點右上角的同步提示看原因" : "✓ 顏色已儲存");
+    } else {
+      themeStatus("✓ 顏色已儲存");
+    }
+    showToast(fbSyncState === "error" ? "顏色儲存到雲端失敗。" : "顏色已儲存。");
+  }
+  function renderAppearance(){
+    const t = state.theme || DEFAULT_THEME;
+    if(themeDraft){ themeDraft = null; applyTheme(t); }
+    setThemePickers(t);
+    themeStatus("");
+  }
+  /* 沒按儲存就切到別的分頁：恢復原本顏色，並問一次要不要存 */
+  function leaveAppearance(){
+    if(!themeDraft) return;
+    const draft = themeDraft;
+    renderAppearance();
+    showConfirm("剛剛挑的顏色還沒儲存，要儲存嗎？", () => { previewTheme(draft); saveThemeDraft(); });
   }
 
   function showConfirm(message, onConfirm){
@@ -6254,6 +6301,7 @@
   function switchView(view){
     // 非老闆只能看店面與購物車
     if(!isOwner() && view !== "store" && view !== "cart") view = "store";
+    if(view !== "appearance" && isOwner()) leaveAppearance();
     document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.view === view));
     document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + view));
     if(view === "store") renderStore();
@@ -6880,43 +6928,24 @@
       persist();
     });
 
-    // appearance / theme
-    // 拖動色盤時 input 事件一秒會跳幾十次；每次都完整存檔（整份資料含照片轉文字再寫入）會卡到色盤一頓一頓地跳。
-    // 所以拖動時只即時換色，停手 0.7 秒、關掉色盤、或離開頁面時才存一次。
-    let themeSaveTimer = null;
-    function flushThemeSave(){
-      if(themeSaveTimer === null) return;
-      clearTimeout(themeSaveTimer); themeSaveTimer = null;
-      persist();
-    }
-    function onThemeInput(){
-      state.theme = {
-        primary: document.getElementById("themePrimary").value,
-        bg: document.getElementById("themeBg").value,
-        amber: document.getElementById("themeAmber").value,
-        danger: document.getElementById("themeDanger").value
-      };
-      applyTheme(state.theme);
-      clearTimeout(themeSaveTimer);
-      themeSaveTimer = setTimeout(flushThemeSave, 700);
-    }
+    // appearance / theme：挑顏色只預覽，不自動存檔（挑到一半被存檔／同步打斷，色盤會跳掉）
+    const onThemeInput = () => previewTheme({
+      primary: document.getElementById("themePrimary").value,
+      bg: document.getElementById("themeBg").value,
+      amber: document.getElementById("themeAmber").value,
+      danger: document.getElementById("themeDanger").value
+    });
     ["themePrimary","themeBg","themeAmber","themeDanger"].forEach(id => {
       const el = document.getElementById(id);
       el.oninput = onThemeInput;
-      el.onchange = () => { onThemeInput(); flushThemeSave(); };
+      el.onchange = onThemeInput;
     });
-    // 離開頁面時：先把延後中的顏色存起來，再立刻送上雲端（只存起來的話，雲端那個 0.8 秒的排隊來不及跑）
-    const flushThemeOnLeave = () => { flushThemeSave(); fbFlushPendingSave(); };
-    document.addEventListener("visibilitychange", () => { if(document.visibilityState === "hidden") flushThemeOnLeave(); });
-    window.addEventListener("pagehide", flushThemeOnLeave);
+    document.getElementById("btnSaveTheme").onclick = saveThemeDraft;
     document.getElementById("btnResetTheme").onclick = () => {
-      clearTimeout(themeSaveTimer); themeSaveTimer = null;
-      state.theme = { ...DEFAULT_THEME };
-      applyTheme(state.theme);
-      renderAppearance();
-      persist();
-      showToast("已還原預設顏色。");
+      setThemePickers(DEFAULT_THEME);
+      previewTheme({ ...DEFAULT_THEME });
     };
+    window.addEventListener("beforeunload", e => { if(themeDraft){ e.preventDefault(); e.returnValue = ""; } });
 
     /* ===== Firebase：登入 / 上傳 / 登入狀態變化 ===== */
     document.getElementById("btnCloudUpload").onclick = async () => {
