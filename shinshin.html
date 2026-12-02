@@ -6694,15 +6694,15 @@
         refreshDetailOptionsIfOpen(kind, id);
       }
     });
-    // 選項下拉選單：選了就記起來，並重畫卡片／詳情視窗
+    // 選項下拉選單：只記住選了什麼。千萬不要在這裡重畫店面——正在按的選單會被整個換掉，
+    // 手機上就是一按選單就收掉、畫面跟著跳。
     document.addEventListener("change", e => {
       const s = e.target.closest && e.target.closest("[data-opt-select]");
       if(!s) return;
       const [kind, idStr, nameEnc] = s.dataset.optSelect.split(":");
-      const id = Number(idStr);
-      setSelectedOption(kind, id, decodeURIComponent(nameEnc), decodeURIComponent(s.value));
-      renderStore();
-      refreshDetailOptionsIfOpen(kind, id);
+      setSelectedOption(kind, Number(idStr), decodeURIComponent(nameEnc), decodeURIComponent(s.value));
+      // 同一個商品的卡片和詳情視窗各有一份選單，只同步值
+      document.querySelectorAll("[data-opt-select]").forEach(o => { if(o !== s && o.dataset.optSelect === s.dataset.optSelect) o.value = s.value; });
     });
 
     document.getElementById("galleryPrev").onclick = () => {
